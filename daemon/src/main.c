@@ -6,18 +6,18 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-int main(int argc, char *argv[]) {
+int main(int argc,
+         char* argv[]) {
     if (argc != 2) {
         fprintf(stderr, "Usage: %s PID\n", argv[0]);
         return EXIT_FAILURE;
     }
 
-    const char *arg = argv[1];
-    char *end;
+    const char* arg = argv[1];
+    char* end;
     errno = 0;
     long pid = strtol(arg, &end, 10);
-    if (arg[0] < '0' || arg[0] > '9' || *end != '\0' || errno == ERANGE ||
-        pid <= 0 || pid > INT_MAX) {
+    if (arg[0] < '0' || arg[0] > '9' || *end != '\0' || errno == ERANGE || pid <= 0 || pid > INT_MAX) {
         fprintf(stderr, "Invalid PID: %s\n", arg);
         return EXIT_FAILURE;
     }
@@ -31,10 +31,10 @@ int main(int argc, char *argv[]) {
 
     const size_t initial_cwd_capacity = 100;
     size_t capacity = initial_cwd_capacity;
-    char *cwd = NULL;
+    char* cwd = NULL;
     ssize_t length;
     for (;;) {
-        char *buffer = realloc(cwd, capacity);
+        char* buffer = realloc(cwd, capacity);
         if (buffer == NULL) {
             perror("Could not allocate a path buffer");
             free(cwd);
@@ -49,9 +49,8 @@ int main(int argc, char *argv[]) {
             free(cwd);
             return EXIT_FAILURE;
         }
-        if ((size_t)length < capacity - 1) {
+        if ((size_t)length < capacity - 1)
             break;
-        }
         if (capacity > (size_t)SSIZE_MAX / 2) {
             fprintf(stderr, "Working directory path is too long: %s\n", path);
             free(cwd);
