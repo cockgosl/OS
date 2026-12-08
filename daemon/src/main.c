@@ -2,9 +2,11 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <dirent.h>
 
 int main(int argc,
          char* argv[]) {
@@ -33,7 +35,7 @@ int main(int argc,
     size_t capacity = initial_cwd_capacity;
     char* cwd = NULL;
     ssize_t length;
-    for (;;) {
+    while (true) {
         char* buffer = realloc(cwd, capacity);
         if (buffer == NULL) {
             perror("Could not allocate a path buffer");
@@ -66,6 +68,40 @@ int main(int argc,
         return EXIT_FAILURE;
     }
 
+    DIR* directory = opendir(cwd);
+    if (directory == NULL) {
+        perror("Could not open the working directory");
+        free(cwd);
+        return EXIT_FAILURE;
+    }
+
+    int status = EXIT_SUCCESS;
+    while (true) {
+        errno = 0;
+        struct dirent* entry = readdir(directory);
+        if (entry == NULL) {
+            if (errno != 0) {
+                perror("Could not read the working directory");
+                status = EXIT_FAILURE;
+            }
+            break;
+        }
+        if (printf("%s\n", entry->d_name) < 0) {
+            perror("Could not write a directory entry");
+            status = EXIT_FAILURE;
+            break;
+        }
+    }
+
+    if (closedir(directory) == -1) {
+        perror("Could not close the working directory");
+        status = EXIT_FAILURE;
+    }
+    if (status == EXIT_SUCCESS && fflush(stdout) == EOF) {
+        perror("Could not write the directory entries");
+        status = EXIT_FAILURE;
+    }
+
     free(cwd);
-    return EXIT_SUCCESS;
+    return status;
 }
