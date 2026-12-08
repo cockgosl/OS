@@ -7,7 +7,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_executable(daemon src/main.c src/file_scan.c)
+add_executable(daemon src/main.c src/file_scan.c src/file_processing.c)
 target_include_directories(daemon PRIVATE include)
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")

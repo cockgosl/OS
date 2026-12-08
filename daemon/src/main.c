@@ -1,3 +1,4 @@
+#include "file_processing.h"
 #include "file_scan.h"
 
 #include <errno.h>
@@ -17,7 +18,14 @@ static bool parse_pid(const char* argument,
     return true;
 }
 
-static bool print_file_name(const char* name) {
+static bool print_text_file_name(int directory_fd,
+                                 const char* name) {
+    enum file_kind kind = classify_file(directory_fd, name);
+    if (kind == FILE_KIND_ERROR)
+        return false;
+    if (kind == FILE_KIND_BINARY)
+        return true;
+
     if (printf("%s\n", name) < 0) {
         perror("Could not write a directory entry");
         return false;
@@ -48,7 +56,7 @@ int main(int argc,
         return EXIT_FAILURE;
     }
 
-    bool success = visit_regular_files(cwd, print_file_name);
+    bool success = visit_regular_files(cwd, print_text_file_name);
     if (success && fflush(stdout) == EOF) {
         perror("Could not write the directory entries");
         success = false;
