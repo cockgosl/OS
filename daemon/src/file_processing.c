@@ -85,27 +85,97 @@ static enum file_kind classify_with_file(int input_fd,
     return strcmp(encoding, "binary") == 0 ? FILE_KIND_BINARY : FILE_KIND_TEXT;
 }
 
-enum file_kind classify_file(int directory_fd,
-                             const char* name) {
+static int open_regular_file(int directory_fd,
+                             const char* name,
+                             struct stat* info) {
     int input_fd = openat(directory_fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (input_fd == -1) {
         perror(name);
-        return FILE_KIND_ERROR;
+        return -1;
     }
 
-    struct stat info;
-    if (fstat(input_fd, &info) == -1) {
+    if (fstat(input_fd, info) == -1) {
         perror(name);
         close(input_fd);
-        return FILE_KIND_ERROR;
+        return -1;
     }
-    if (!S_ISREG(info.st_mode)) {
+    if (!S_ISREG(info->st_mode)) {
         fprintf(stderr, "No longer a regular file: %s\n", name);
         close(input_fd);
-        return FILE_KIND_ERROR;
+        return -1;
     }
+    return input_fd;
+}
+
+enum file_kind classify_file(int directory_fd,
+                             const char* name) {
+    struct stat info;
+    int input_fd = open_regular_file(directory_fd, name, &info);
+    if (input_fd == -1)
+        return FILE_KIND_ERROR;
 
     enum file_kind kind = info.st_size == 0 ? FILE_KIND_TEXT : classify_with_file(input_fd, name);
     close(input_fd);
     return kind;
+}
+
+static bool copy_contents(int input_fd,
+                          int output_fd,
+                          const char* name) {
+    char buffer[4096];
+    while (true) {
+        ssize_t count = read(input_fd, buffer, sizeof(buffer));
+        if (count == 0)
+            return true;
+        if (count < 0) {
+            if (errno == EINTR)
+                continue;
+            perror(name);
+            return false;
+        }
+
+        size_t length = (size_t)count;
+        size_t offset = 0;
+        while (offset < length) {
+            ssize_t written = write(output_fd, buffer + offset, length - offset);
+            if (written < 0) {
+                if (errno == EINTR)
+                    continue;
+                perror(name);
+                return false;
+            }
+            if (written == 0) {
+                fprintf(stderr, "Could not finish writing snapshot file: %s\n", name);
+                return false;
+            }
+            offset += (size_t)written;
+        }
+    }
+}
+
+bool copy_regular_file(int source_directory_fd,
+                       int snapshot_directory_fd,
+                       const char* name) {
+    struct stat info;
+    int input_fd = open_regular_file(source_directory_fd, name, &info);
+    if (input_fd == -1)
+        return false;
+
+    int output_fd = openat(snapshot_directory_fd, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (output_fd == -1) {
+        perror(name);
+        close(input_fd);
+        return false;
+    }
+
+    bool success = copy_contents(input_fd, output_fd, name);
+    if (close(output_fd) == -1) {
+        perror(name);
+        success = false;
+    }
+    close(input_fd);
+
+    if (!success && unlinkat(snapshot_directory_fd, name, 0) == -1)
+        perror("Could not remove the incomplete snapshot file");
+    return success;
 }

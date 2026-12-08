@@ -55,7 +55,9 @@ char* read_process_cwd(long pid) {
 
 bool visit_regular_files(const char* cwd,
                          bool (*visit)(int directory_fd,
-                                       const char* name)) {
+                                       const char* name,
+                                       void* context),
+                         void* context) {
     DIR* directory = opendir(cwd);
     if (directory == NULL) {
         perror("Could not open the working directory");
@@ -91,7 +93,7 @@ bool visit_regular_files(const char* cwd,
             if (!S_ISREG(info.st_mode))
                 continue;
 
-            if (!visit(directory_fd, entry->d_name)) {
+            if (!visit(directory_fd, entry->d_name, context)) {
                 success = false;
                 break;
             }

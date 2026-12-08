@@ -1,10 +1,14 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "file_processing.h"
 #include "file_scan.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 static bool parse_pid(const char* argument,
                       long* pid) {
@@ -18,13 +22,18 @@ static bool parse_pid(const char* argument,
     return true;
 }
 
-static bool print_text_file_name(int directory_fd,
-                                 const char* name) {
+static bool process_text_file(int directory_fd,
+                              const char* name,
+                              void* context) {
     enum file_kind kind = classify_file(directory_fd, name);
     if (kind == FILE_KIND_ERROR)
         return false;
     if (kind == FILE_KIND_BINARY)
         return true;
+
+    int snapshot_fd = *(int*)context;
+    if (snapshot_fd != -1 && !copy_regular_file(directory_fd, snapshot_fd, name))
+        return false;
 
     if (printf("%s\n", name) < 0) {
         perror("Could not write a directory entry");
@@ -35,8 +44,8 @@ static bool print_text_file_name(int directory_fd,
 
 int main(int argc,
          char* argv[]) {
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s PID\n", argv[0]);
+    if (argc != 2 && argc != 3) {
+        fprintf(stderr, "Usage: %s PID [SNAPSHOT_DIR]\n", argv[0]);
         return EXIT_FAILURE;
     }
 
@@ -56,7 +65,21 @@ int main(int argc,
         return EXIT_FAILURE;
     }
 
-    bool success = visit_regular_files(cwd, print_text_file_name);
+    int snapshot_fd = -1;
+    if (argc == 3) {
+        snapshot_fd = open(argv[2], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (snapshot_fd == -1) {
+            perror(argv[2]);
+            free(cwd);
+            return EXIT_FAILURE;
+        }
+    }
+
+    bool success = visit_regular_files(cwd, process_text_file, &snapshot_fd);
+    if (snapshot_fd != -1 && close(snapshot_fd) == -1) {
+        perror("Could not close the snapshot directory");
+        success = false;
+    }
     if (success && fflush(stdout) == EOF) {
         perror("Could not write the directory entries");
         success = false;
