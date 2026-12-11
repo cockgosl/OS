@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "monitor.h"
+#include "daemonize.h"
 #include "monitor_control.h"
 #include "file_processing.h"
 #include "file_scan.h"
@@ -29,6 +30,7 @@ struct monitor_history {
     uintmax_t base_number;
     uintmax_t max_snapshots;
     uintmax_t series;
+    uintmax_t pid_start_time;
     long pid;
     struct monitor_history* next;
 };
@@ -149,9 +151,23 @@ static bool copy_text_entry(int directory_fd,
     return copy_regular_file(directory_fd, *snapshot_fd, name);
 }
 
-static bool take_snapshot(long pid,
+static bool process_is_current(const struct monitor_history* history) {
+    uintmax_t start_time;
+    if (!read_process_start_time(history->pid, &start_time))
+        return false;
+    if (start_time != history->pid_start_time) {
+        fprintf(stderr, "The process using PID %ld has changed\n", history->pid);
+        return false;
+    }
+    return true;
+}
+
+static bool take_snapshot(const struct monitor_history* history,
                           const char* path) {
-    char* cwd = read_process_cwd(pid);
+    if (!process_is_current(history))
+        return false;
+
+    char* cwd = read_process_cwd(history->pid);
     if (cwd == NULL)
         return false;
 
@@ -172,7 +188,7 @@ static bool take_snapshot(long pid,
     }
 
     free(cwd);
-    return success;
+    return success && process_is_current(history);
 }
 
 static bool publish_index(const struct monitor_history* history,
@@ -271,8 +287,7 @@ done:
     return result;
 }
 
-static enum sample_result record_sample(struct monitor_history* history,
-                                        long pid) {
+static enum sample_result record_sample(struct monitor_history* history) {
     if (history->latest_number == UINTMAX_MAX) {
         fprintf(stderr, "The monitor exhausted its sample numbers\n");
         return SAMPLE_STOP;
@@ -287,7 +302,7 @@ static enum sample_result record_sample(struct monitor_history* history,
 
     if (candidate == NULL || pending == NULL || previous == NULL)
         goto done;
-    if (take_snapshot(pid, candidate) && save_snapshot_sample(previous, candidate, pending))
+    if (take_snapshot(history, candidate) && save_snapshot_sample(previous, candidate, pending))
         result = publish_sample(history, pending, number);
 
     if (history->latest_number == number) {
@@ -330,7 +345,7 @@ static struct monitor_history* create_history(const char* root,
     history->pid = pid;
     history->max_snapshots = (uintmax_t)max_snapshots;
 
-    if (history->directory == NULL) {
+    if (history->directory == NULL || !read_process_start_time(pid, &history->pid_start_time)) {
         free_history(history);
         return NULL;
     }
@@ -347,7 +362,7 @@ static struct monitor_history* create_history(const char* root,
         if (mkdir(history->workspace, 0700) == -1)
             perror(history->workspace);
         else
-            initialized = take_snapshot(pid, base) && publish_index(history, base, 0, 0);
+            initialized = take_snapshot(history, base) && publish_index(history, base, 0, 0);
     }
 
     free(base);
@@ -470,8 +485,13 @@ static bool set_next_deadline(struct monitor_session* session,
 
 static bool change_pid(struct monitor_session* session,
                        long pid) {
-    if (pid == session->active->pid)
-        return true;
+    if (pid == session->active->pid) {
+        uintmax_t start_time;
+        if (!read_process_start_time(pid, &start_time))
+            return false;
+        if (start_time == session->active->pid_start_time)
+            return true;
+    }
     if (session->active->series == UINTMAX_MAX)
         return false;
 
@@ -716,14 +736,11 @@ static enum timer_event wait_for_tick(struct monitor_session* session,
 static bool monitor_loop(struct monitor_session* session,
                          struct monitor_control* control,
                          int signal_fd) {
-    if (!set_next_deadline(session, session->period_ms))
-        return false;
-
     while (true) {
         enum timer_event event = wait_for_tick(session, control, signal_fd);
         if (event != TIMER_TICK)
             return event == TIMER_STOP;
-        if (record_sample(session->active, session->active->pid) == SAMPLE_STOP || !trim_archives(session))
+        if (record_sample(session->active) == SAMPLE_STOP || !trim_archives(session))
             return false;
 
         struct timespec now;
@@ -737,11 +754,56 @@ static bool monitor_loop(struct monitor_session* session,
     }
 }
 
+static char* publish_daemon_pid(const char* directory) {
+    char* path = join_path(directory, "daemon.pid");
+    if (path == NULL)
+        return NULL;
+
+    FILE* stream = fopen(path, "wxe");
+    if (stream == NULL) {
+        perror(path);
+        free(path);
+        return NULL;
+    }
+
+    bool success = fprintf(stream, "%jd\n", (intmax_t)getpid()) >= 0;
+    if (!success)
+        perror(path);
+    if (fclose(stream) == EOF) {
+        perror(path);
+        success = false;
+    }
+    if (!success) {
+        remove_tree(AT_FDCWD, path);
+        free(path);
+        return NULL;
+    }
+    return path;
+}
+
+static bool notify_monitor_ready(int* startup_fd) {
+    if (*startup_fd == -1)
+        return true;
+
+    const char ready = '1';
+    ssize_t count;
+    do {
+        count = write(*startup_fd, &ready, 1);
+    } while (count == -1 && errno == EINTR);
+    if (count != 1)
+        perror("Could not send daemon startup status");
+
+    close(*startup_fd);
+    *startup_fd = -1;
+    return count == 1;
+}
+
 static bool monitor_directory(long pid,
                               const char* directory,
                               long period_ms,
                               long max_snapshots,
-                              const sigset_t* signals) {
+                              const sigset_t* signals,
+                              int* startup_fd) {
     struct monitor_history* initial = create_history(directory, 0, pid, max_snapshots);
     if (initial == NULL)
         return false;
@@ -754,14 +816,23 @@ static bool monitor_directory(long pid,
         .max_snapshots = max_snapshots,
     };
     bool success = false;
-    if (publish_active_history(directory, initial)) {
+    bool configured = publish_active_history(directory, initial);
+    char* daemon_pid = NULL;
+    if (configured && *startup_fd != -1) {
+        if (redirect_daemon_streams(directory))
+            daemon_pid = publish_daemon_pid(directory);
+        configured = daemon_pid != NULL;
+    }
+
+    if (configured) {
         int signal_fd = signalfd(-1, signals, SFD_NONBLOCK | SFD_CLOEXEC);
         if (signal_fd == -1) {
             perror("Could not create the monitor signal descriptor");
         } else {
             struct monitor_control control;
             if (open_monitor_control(&control, directory)) {
-                success = monitor_loop(&session, &control, signal_fd);
+                if (set_next_deadline(&session, period_ms) && notify_monitor_ready(startup_fd))
+                    success = monitor_loop(&session, &control, signal_fd);
                 if (!close_monitor_control(&control))
                     success = false;
             }
@@ -776,13 +847,21 @@ static bool monitor_directory(long pid,
             success = false;
         free_history(history);
     }
+    if (daemon_pid != NULL) {
+        if (unlink(daemon_pid) == -1) {
+            perror(daemon_pid);
+            success = false;
+        }
+        free(daemon_pid);
+    }
     return success;
 }
 
-bool run_monitor(long pid,
-                 const char* history_directory,
-                 long period_ms,
-                 long max_snapshots) {
+static bool run_monitor_with_status(long pid,
+                                    const char* history_directory,
+                                    long period_ms,
+                                    long max_snapshots,
+                                    int startup_fd) {
     sigset_t signals;
     sigset_t previous_signals;
     sigemptyset(&signals);
@@ -790,13 +869,32 @@ bool run_monitor(long pid,
     sigaddset(&signals, SIGTERM);
     if (sigprocmask(SIG_BLOCK, &signals, &previous_signals) == -1) {
         perror("Could not block monitor stop signals");
+        if (startup_fd != -1)
+            close(startup_fd);
         return false;
     }
 
-    bool success = monitor_directory(pid, history_directory, period_ms, max_snapshots, &signals);
+    bool success = monitor_directory(pid, history_directory, period_ms, max_snapshots, &signals, &startup_fd);
+    if (startup_fd != -1)
+        close(startup_fd);
     if (sigprocmask(SIG_SETMASK, &previous_signals, NULL) == -1) {
         perror("Could not restore the signal mask");
         return false;
     }
     return success;
+}
+
+bool run_monitor(long pid,
+                 const char* history_directory,
+                 long period_ms,
+                 long max_snapshots) {
+    return run_monitor_with_status(pid, history_directory, period_ms, max_snapshots, -1);
+}
+
+bool run_monitor_detached(long pid,
+                          const char* history_directory,
+                          long period_ms,
+                          long max_snapshots,
+                          int startup_fd) {
+    return run_monitor_with_status(pid, history_directory, period_ms, max_snapshots, startup_fd);
 }

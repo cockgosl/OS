@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "daemonize.h"
 #include "file_processing.h"
 #include "file_scan.h"
 #include "monitor.h"
@@ -26,6 +27,36 @@ static bool parse_positive_int(const char* argument,
 
     *number = value;
     return true;
+}
+
+static int run_monitor_command(const char* program,
+                               int argument_count,
+                               char* const arguments[],
+                               bool detached) {
+    if (argument_count != 3 && argument_count != 4) {
+        fprintf(stderr, "Usage: %s [-i|-d] PID HISTORY_DIR PERIOD_MS [MAX_SNAPSHOTS]\n", program);
+        return EXIT_FAILURE;
+    }
+
+    long pid;
+    long period_ms;
+    long max_snapshots = 100;
+    if (!parse_positive_int(arguments[0], &pid)) {
+        fprintf(stderr, "Invalid PID: %s\n", arguments[0]);
+        return EXIT_FAILURE;
+    }
+    if (!parse_positive_int(arguments[2], &period_ms)) {
+        fprintf(stderr, "Invalid period in milliseconds: %s\n", arguments[2]);
+        return EXIT_FAILURE;
+    }
+    if (argument_count == 4 && !parse_positive_int(arguments[3], &max_snapshots)) {
+        fprintf(stderr, "Invalid snapshot limit: %s\n", arguments[3]);
+        return EXIT_FAILURE;
+    }
+
+    bool success = detached ? start_monitor_daemon(pid, arguments[1], period_ms, max_snapshots)
+                            : run_monitor(pid, arguments[1], period_ms, max_snapshots);
+    return success ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 static bool process_text_file(int directory_fd,
@@ -58,30 +89,8 @@ int main(int argc,
         return send_monitor_command(argv[2], argc - 3, argv + 3) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
-    if (argc > 1 && strcmp(argv[1], "--monitor") == 0) {
-        if (argc != 5 && argc != 6) {
-            fprintf(stderr, "Usage: %s --monitor PID HISTORY_DIR PERIOD_MS [MAX_SNAPSHOTS]\n", argv[0]);
-            return EXIT_FAILURE;
-        }
-
-        long pid;
-        long period_ms;
-        long max_snapshots = 100;
-        if (!parse_positive_int(argv[2], &pid)) {
-            fprintf(stderr, "Invalid PID: %s\n", argv[2]);
-            return EXIT_FAILURE;
-        }
-        if (!parse_positive_int(argv[4], &period_ms)) {
-            fprintf(stderr, "Invalid period in milliseconds: %s\n", argv[4]);
-            return EXIT_FAILURE;
-        }
-        if (argc == 6 && !parse_positive_int(argv[5], &max_snapshots)) {
-            fprintf(stderr, "Invalid snapshot limit: %s\n", argv[5]);
-            return EXIT_FAILURE;
-        }
-
-        return run_monitor(pid, argv[3], period_ms, max_snapshots) ? EXIT_SUCCESS : EXIT_FAILURE;
-    }
+    if (argc > 1 && (strcmp(argv[1], "--monitor") == 0 || strcmp(argv[1], "-i") == 0 || strcmp(argv[1], "-d") == 0))
+        return run_monitor_command(argv[0], argc - 2, argv + 2, strcmp(argv[1], "-d") == 0);
 
     if (argc > 1 && strcmp(argv[1], "--test-period") == 0) {
         if (argc != 3) {
@@ -127,6 +136,9 @@ int main(int argc,
         }
         return compare_snapshot_files(argv[2], argv[3]);
     }
+
+    if (argc == 4 || argc == 5)
+        return run_monitor_command(argv[0], argc - 1, argv + 1, false);
 
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "Usage: %s PID [SNAPSHOT_DIR]\n", argv[0]);

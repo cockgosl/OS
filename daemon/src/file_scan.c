@@ -5,9 +5,11 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -51,6 +53,70 @@ char* read_process_cwd(long pid) {
 
     cwd[length] = '\0';
     return cwd;
+}
+
+static bool parse_process_start_time(const char* record,
+                                     uintmax_t* start_time) {
+    /* comm can contain spaces, newlines and parentheses. */
+    const char* comm_end = strrchr(record, ')');
+    if (comm_end == NULL || comm_end[1] != ' ')
+        return false;
+
+    const char* field = comm_end + 1;
+    for (int number = 3; number < 22; ++number) {
+        field += strspn(field, " \t");
+        size_t length = strcspn(field, " \t\n");
+        if (length == 0)
+            return false;
+        field += length;
+    }
+
+    field += strspn(field, " \t");
+    if (*field < '0' || *field > '9')
+        return false;
+    char* end;
+    errno = 0;
+    uintmax_t value = strtoumax(field, &end, 10);
+    if (errno == ERANGE || *end != ' ')
+        return false;
+
+    *start_time = value;
+    return true;
+}
+
+bool read_process_start_time(long pid,
+                             uintmax_t* start_time) {
+    char path[100];
+    int path_length = snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+    if (path_length < 0 || (size_t)path_length >= sizeof(path)) {
+        fprintf(stderr, "Could not format the procfs stat path for PID %ld\n", pid);
+        return false;
+    }
+
+    FILE* stat_file = fopen(path, "r");
+    if (stat_file == NULL) {
+        perror(path);
+        return false;
+    }
+
+    char record[4096];
+    size_t count = fread(record, 1, sizeof(record) - 1, stat_file);
+    bool success = !ferror(stat_file);
+    if (!success)
+        perror(path);
+    if (fclose(stat_file) == EOF) {
+        perror(path);
+        success = false;
+    }
+    if (!success)
+        return false;
+
+    record[count] = '\0';
+    if (count == sizeof(record) - 1 || !parse_process_start_time(record, start_time)) {
+        fprintf(stderr, "Could not read the process start time from %s\n", path);
+        return false;
+    }
+    return true;
 }
 
 bool visit_regular_files(const char* cwd,

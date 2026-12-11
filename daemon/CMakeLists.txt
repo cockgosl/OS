@@ -16,6 +16,7 @@ add_executable(daemon
     src/monitor_timer.c
     src/monitor.c
     src/monitor_control.c
+    src/daemonize.c
 )
 target_include_directories(daemon PRIVATE include)
 
