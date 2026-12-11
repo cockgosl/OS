@@ -89,7 +89,7 @@ int main(int argc,
         return send_monitor_command(argv[2], argc - 3, argv + 3) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
-    if (argc > 1 && (strcmp(argv[1], "--monitor") == 0 || strcmp(argv[1], "-i") == 0 || strcmp(argv[1], "-d") == 0))
+    if (argc > 1 && (strcmp(argv[1], "-i") == 0 || strcmp(argv[1], "-d") == 0))
         return run_monitor_command(argv[0], argc - 2, argv + 2, strcmp(argv[1], "-d") == 0);
 
     if (argc > 1 && strcmp(argv[1], "--test-period") == 0) {

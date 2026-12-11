@@ -36,9 +36,7 @@
 
 | Команда | Режим |
 | --- | --- |
-| `daemon -i PID HISTORY_DIR PERIOD_MS [MAX_SNAPSHOTS]` | Мониторинг в текущем терминале |
-| `daemon PID HISTORY_DIR PERIOD_MS [MAX_SNAPSHOTS]` | Мониторинг в текущем терминале |
-| `daemon --monitor PID HISTORY_DIR PERIOD_MS [MAX_SNAPSHOTS]` | Явная команда интерактивного мониторинга |
+| `daemon [-i] PID HISTORY_DIR PERIOD_MS [MAX_SNAPSHOTS]` | Мониторинг в текущем терминале. Флаг `-i` необязателен. |
 | `daemon -d PID HISTORY_DIR PERIOD_MS [MAX_SNAPSHOTS]` | Фоновый мониторинг без управляющего терминала |
 
 В фоновом режиме команда возвращает управление после записи базы и открытия
