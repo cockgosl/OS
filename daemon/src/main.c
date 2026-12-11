@@ -92,19 +92,6 @@ int main(int argc,
     if (argc > 1 && (strcmp(argv[1], "-i") == 0 || strcmp(argv[1], "-d") == 0))
         return run_monitor_command(argv[0], argc - 2, argv + 2, strcmp(argv[1], "-d") == 0);
 
-    if (argc > 1 && strcmp(argv[1], "--test-period") == 0) {
-        if (argc != 3) {
-            fprintf(stderr, "Usage: %s --test-period PERIOD_MS\n", argv[0]);
-            return EXIT_FAILURE;
-        }
-        long period_ms;
-        if (!parse_positive_int(argv[2], &period_ms)) {
-            fprintf(stderr, "Invalid period in milliseconds: %s\n", argv[2]);
-            return EXIT_FAILURE;
-        }
-        return run_period_probe(period_ms) ? EXIT_SUCCESS : EXIT_FAILURE;
-    }
-
     if (argc > 1 && strcmp(argv[1], "--restore") == 0) {
         if (argc < 5) {
             fprintf(stderr, "Usage: %s --restore BASE_DIR OUTPUT_DIR SAMPLE_DIR...\n", argv[0]);
