@@ -46,6 +46,22 @@ static bool process_text_file(int directory_fd,
 
 int main(int argc,
          char* argv[]) {
+    if (argc > 1 && strcmp(argv[1], "--save-sample") == 0) {
+        if (argc != 5) {
+            fprintf(stderr, "Usage: %s --save-sample OLD_DIR NEW_DIR SAMPLE_DIR\n", argv[0]);
+            return SNAPSHOT_DIFF_ERROR;
+        }
+        return save_snapshot_sample(argv[2], argv[3], argv[4]) ? EXIT_SUCCESS : SNAPSHOT_DIFF_ERROR;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--diff-snapshots") == 0) {
+        if (argc != 4) {
+            fprintf(stderr, "Usage: %s --diff-snapshots OLD_DIR NEW_DIR\n", argv[0]);
+            return SNAPSHOT_DIFF_ERROR;
+        }
+        return compare_snapshots(argv[2], argv[3]);
+    }
+
     if (argc > 1 && strcmp(argv[1], "--diff") == 0) {
         if (argc != 4) {
             fprintf(stderr, "Usage: %s --diff OLD_FILE NEW_FILE\n", argv[0]);
