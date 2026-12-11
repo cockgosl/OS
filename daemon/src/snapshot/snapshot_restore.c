@@ -1,8 +1,8 @@
 #define _GNU_SOURCE
 
-#include "snapshot_restore.h"
-#include "file_processing.h"
-#include "file_scan.h"
+#include "snapshot/snapshot_restore.h"
+#include "files/file_processing.h"
+#include "files/file_scan.h"
 
 #include <dirent.h>
 #include <errno.h>

@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "file_scan.h"
+#include "files/file_scan.h"
 
 #include <dirent.h>
 #include <errno.h>

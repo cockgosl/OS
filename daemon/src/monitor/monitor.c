@@ -1,13 +1,13 @@
 #define _GNU_SOURCE
 
-#include "monitor.h"
-#include "daemonize.h"
-#include "monitor_control.h"
-#include "file_processing.h"
-#include "file_scan.h"
-#include "monitor_timer.h"
-#include "snapshot_diff.h"
-#include "snapshot_restore.h"
+#include "monitor/monitor.h"
+#include "monitor/daemonize.h"
+#include "monitor/monitor_control.h"
+#include "files/file_processing.h"
+#include "files/file_scan.h"
+#include "monitor/monitor_timer.h"
+#include "snapshot/snapshot_diff.h"
+#include "snapshot/snapshot_restore.h"
 
 #include <dirent.h>
 #include <errno.h>

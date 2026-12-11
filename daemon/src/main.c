@@ -1,13 +1,13 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "daemonize.h"
-#include "file_processing.h"
-#include "file_scan.h"
-#include "monitor.h"
-#include "monitor_control.h"
-#include "monitor_timer.h"
-#include "snapshot_diff.h"
-#include "snapshot_restore.h"
+#include "monitor/daemonize.h"
+#include "files/file_processing.h"
+#include "files/file_scan.h"
+#include "monitor/monitor.h"
+#include "monitor/monitor_control.h"
+#include "monitor/monitor_timer.h"
+#include "snapshot/snapshot_diff.h"
+#include "snapshot/snapshot_restore.h"
 
 #include <errno.h>
 #include <fcntl.h>

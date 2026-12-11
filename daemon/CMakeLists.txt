@@ -9,14 +9,14 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 add_executable(daemon
     src/main.c
-    src/file_scan.c
-    src/file_processing.c
-    src/snapshot_diff.c
-    src/snapshot_restore.c
-    src/monitor_timer.c
-    src/monitor.c
-    src/monitor_control.c
-    src/daemonize.c
+    src/files/file_scan.c
+    src/files/file_processing.c
+    src/snapshot/snapshot_diff.c
+    src/snapshot/snapshot_restore.c
+    src/monitor/monitor_timer.c
+    src/monitor/monitor.c
+    src/monitor/monitor_control.c
+    src/monitor/daemonize.c
 )
 target_include_directories(daemon PRIVATE include)
 

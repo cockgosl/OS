@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 
-#include "daemonize.h"
-#include "monitor.h"
+#include "monitor/daemonize.h"
+#include "monitor/monitor.h"
 
 #include <dirent.h>
 #include <errno.h>

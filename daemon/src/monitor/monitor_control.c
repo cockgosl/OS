@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 
-#include "monitor_control.h"
+#include "monitor/monitor_control.h"
 
 #include <errno.h>
 #include <fcntl.h>

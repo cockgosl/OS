@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "snapshot_diff.h"
-#include "file_processing.h"
-#include "file_scan.h"
+#include "snapshot/snapshot_diff.h"
+#include "files/file_processing.h"
+#include "files/file_scan.h"
 
 #include <errno.h>
 #include <fcntl.h>
