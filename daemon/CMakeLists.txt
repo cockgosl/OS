@@ -13,6 +13,8 @@ add_executable(daemon
     src/file_processing.c
     src/snapshot_diff.c
     src/snapshot_restore.c
+    src/monitor_timer.c
+    src/monitor.c
 )
 target_include_directories(daemon PRIVATE include)
 

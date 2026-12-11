@@ -2,6 +2,8 @@
 
 #include "file_processing.h"
 #include "file_scan.h"
+#include "monitor.h"
+#include "monitor_timer.h"
 #include "snapshot_diff.h"
 #include "snapshot_restore.h"
 
@@ -13,15 +15,15 @@
 #include <string.h>
 #include <unistd.h>
 
-static bool parse_pid(const char* argument,
-                      long* pid) {
+static bool parse_positive_int(const char* argument,
+                               long* number) {
     char* end;
     errno = 0;
     long value = strtol(argument, &end, 10);
     if (argument[0] < '0' || argument[0] > '9' || *end != '\0' || errno == ERANGE || value <= 0 || value > INT_MAX)
         return false;
 
-    *pid = value;
+    *number = value;
     return true;
 }
 
@@ -47,6 +49,44 @@ static bool process_text_file(int directory_fd,
 
 int main(int argc,
          char* argv[]) {
+    if (argc > 1 && strcmp(argv[1], "--monitor") == 0) {
+        if (argc != 5 && argc != 6) {
+            fprintf(stderr, "Usage: %s --monitor PID HISTORY_DIR PERIOD_MS [MAX_SNAPSHOTS]\n", argv[0]);
+            return EXIT_FAILURE;
+        }
+
+        long pid;
+        long period_ms;
+        long max_snapshots = 100;
+        if (!parse_positive_int(argv[2], &pid)) {
+            fprintf(stderr, "Invalid PID: %s\n", argv[2]);
+            return EXIT_FAILURE;
+        }
+        if (!parse_positive_int(argv[4], &period_ms)) {
+            fprintf(stderr, "Invalid period in milliseconds: %s\n", argv[4]);
+            return EXIT_FAILURE;
+        }
+        if (argc == 6 && !parse_positive_int(argv[5], &max_snapshots)) {
+            fprintf(stderr, "Invalid snapshot limit: %s\n", argv[5]);
+            return EXIT_FAILURE;
+        }
+
+        return run_monitor(pid, argv[3], period_ms, max_snapshots) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--test-period") == 0) {
+        if (argc != 3) {
+            fprintf(stderr, "Usage: %s --test-period PERIOD_MS\n", argv[0]);
+            return EXIT_FAILURE;
+        }
+        long period_ms;
+        if (!parse_positive_int(argv[2], &period_ms)) {
+            fprintf(stderr, "Invalid period in milliseconds: %s\n", argv[2]);
+            return EXIT_FAILURE;
+        }
+        return run_period_probe(period_ms) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
     if (argc > 1 && strcmp(argv[1], "--restore") == 0) {
         if (argc < 5) {
             fprintf(stderr, "Usage: %s --restore BASE_DIR OUTPUT_DIR SAMPLE_DIR...\n", argv[0]);
@@ -85,7 +125,7 @@ int main(int argc,
     }
 
     long pid;
-    if (!parse_pid(argv[1], &pid)) {
+    if (!parse_positive_int(argv[1], &pid)) {
         fprintf(stderr, "Invalid PID: %s\n", argv[1]);
         return EXIT_FAILURE;
     }
