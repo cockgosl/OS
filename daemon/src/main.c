@@ -2,12 +2,14 @@
 
 #include "file_processing.h"
 #include "file_scan.h"
+#include "snapshot_diff.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 static bool parse_pid(const char* argument,
@@ -44,6 +46,14 @@ static bool process_text_file(int directory_fd,
 
 int main(int argc,
          char* argv[]) {
+    if (argc > 1 && strcmp(argv[1], "--diff") == 0) {
+        if (argc != 4) {
+            fprintf(stderr, "Usage: %s --diff OLD_FILE NEW_FILE\n", argv[0]);
+            return SNAPSHOT_DIFF_ERROR;
+        }
+        return compare_snapshot_files(argv[2], argv[3]);
+    }
+
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "Usage: %s PID [SNAPSHOT_DIR]\n", argv[0]);
         return EXIT_FAILURE;
