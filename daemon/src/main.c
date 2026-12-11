@@ -3,6 +3,7 @@
 #include "file_processing.h"
 #include "file_scan.h"
 #include "snapshot_diff.h"
+#include "snapshot_restore.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -46,6 +47,14 @@ static bool process_text_file(int directory_fd,
 
 int main(int argc,
          char* argv[]) {
+    if (argc > 1 && strcmp(argv[1], "--restore") == 0) {
+        if (argc < 5) {
+            fprintf(stderr, "Usage: %s --restore BASE_DIR OUTPUT_DIR SAMPLE_DIR...\n", argv[0]);
+            return EXIT_FAILURE;
+        }
+        return restore_snapshot(argv[2], argv[3], argc - 4, argv + 4) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
     if (argc > 1 && strcmp(argv[1], "--save-sample") == 0) {
         if (argc != 5) {
             fprintf(stderr, "Usage: %s --save-sample OLD_DIR NEW_DIR SAMPLE_DIR\n", argv[0]);
