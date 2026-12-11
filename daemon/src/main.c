@@ -3,6 +3,7 @@
 #include "file_processing.h"
 #include "file_scan.h"
 #include "monitor.h"
+#include "monitor_control.h"
 #include "monitor_timer.h"
 #include "snapshot_diff.h"
 #include "snapshot_restore.h"
@@ -49,6 +50,14 @@ static bool process_text_file(int directory_fd,
 
 int main(int argc,
          char* argv[]) {
+    if (argc > 1 && strcmp(argv[1], "--control") == 0) {
+        if (argc < 4 || argc > 5) {
+            fprintf(stderr, "Usage: %s --control HISTORY_DIR COMMAND [VALUE]\n", argv[0]);
+            return EXIT_FAILURE;
+        }
+        return send_monitor_command(argv[2], argc - 3, argv + 3) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
     if (argc > 1 && strcmp(argv[1], "--monitor") == 0) {
         if (argc != 5 && argc != 6) {
             fprintf(stderr, "Usage: %s --monitor PID HISTORY_DIR PERIOD_MS [MAX_SNAPSHOTS]\n", argv[0]);

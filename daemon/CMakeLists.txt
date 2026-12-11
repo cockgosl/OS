@@ -15,6 +15,7 @@ add_executable(daemon
     src/snapshot_restore.c
     src/monitor_timer.c
     src/monitor.c
+    src/monitor_control.c
 )
 target_include_directories(daemon PRIVATE include)
 

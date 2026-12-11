@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "monitor.h"
+#include "monitor_control.h"
 #include "file_processing.h"
 #include "file_scan.h"
 #include "monitor_timer.h"
@@ -11,20 +12,35 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 struct monitor_history {
-    const char* directory;
-    const char* workspace;
+    char* directory;
+    char* workspace;
     char* latest_snapshot;
     uintmax_t latest_number;
     uintmax_t base_number;
     uintmax_t max_snapshots;
+    uintmax_t series;
+    long pid;
+    struct monitor_history* next;
+};
+
+struct monitor_session {
+    const char* directory;
+    struct monitor_history* oldest;
+    struct monitor_history* active;
+    long period_ms;
+    long max_snapshots;
+    struct timespec deadline;
+    bool failed;
 };
 
 enum sample_result {
@@ -293,58 +309,421 @@ done:
     return result;
 }
 
+static void free_history(struct monitor_history* history) {
+    free(history->latest_snapshot);
+    free(history->workspace);
+    free(history->directory);
+    free(history);
+}
+
+static struct monitor_history* create_history(const char* root,
+                                              uintmax_t series,
+                                              long pid,
+                                              long max_snapshots) {
+    struct monitor_history* history = calloc(1, sizeof(*history));
+    if (history == NULL) {
+        perror("Could not allocate a monitor history");
+        return NULL;
+    }
+    history->directory = series == 0 ? strdup(root) : numbered_path(root, "series", series);
+    history->series = series;
+    history->pid = pid;
+    history->max_snapshots = (uintmax_t)max_snapshots;
+
+    if (history->directory == NULL) {
+        free_history(history);
+        return NULL;
+    }
+    if (mkdir(history->directory, 0700) == -1) {
+        perror(history->directory);
+        free_history(history);
+        return NULL;
+    }
+
+    history->workspace = join_path(history->directory, ".work");
+    char* base = base_path(history, 0);
+    bool initialized = false;
+    if (history->workspace != NULL && base != NULL) {
+        if (mkdir(history->workspace, 0700) == -1)
+            perror(history->workspace);
+        else
+            initialized = take_snapshot(pid, base) && publish_index(history, base, 0, 0);
+    }
+
+    free(base);
+    if (!initialized) {
+        remove_tree(AT_FDCWD, history->directory);
+        free_history(history);
+        return NULL;
+    }
+    return history;
+}
+
+static bool publish_active_history(const char* root,
+                                   const struct monitor_history* history) {
+    char* temporary = join_path(history->workspace, "current.tmp");
+    char* destination = join_path(root, "current");
+    bool success = false;
+
+    if (temporary == NULL || destination == NULL)
+        goto done;
+
+    FILE* stream = fopen(temporary, "wx");
+    if (stream == NULL) {
+        perror(temporary);
+        goto done;
+    }
+    const char* series = history->series == 0 ? "." : strrchr(history->directory, '/') + 1;
+    success = fprintf(stream, "pid %ld\nhistory %s\n", history->pid, series) >= 0;
+    if (!success)
+        perror(temporary);
+    if (fclose(stream) == EOF) {
+        perror(temporary);
+        success = false;
+    }
+    if (success && rename(temporary, destination) == -1) {
+        perror(destination);
+        success = false;
+    }
+    if (!success)
+        remove_tree(AT_FDCWD, temporary);
+
+done:
+    free(destination);
+    free(temporary);
+    return success;
+}
+
+static bool trim_archive_base(struct monitor_history* history) {
+    uintmax_t next_base_number = history->base_number + 1;
+    char* old_base = base_path(history, history->base_number);
+    char* new_base = base_path(history, next_base_number);
+    char* retired_sample = numbered_path(history->directory, "sample", next_base_number);
+    bool success = false;
+
+    if (old_base != NULL && new_base != NULL && retired_sample != NULL &&
+        restore_snapshot(old_base, new_base, 1, &retired_sample)) {
+        uintmax_t first = next_base_number < history->latest_number ? next_base_number + 1 : 0;
+        if (publish_index(history, new_base, first, history->latest_number)) {
+            history->base_number = next_base_number;
+            success = remove_tree(AT_FDCWD, retired_sample);
+            if (!remove_tree(AT_FDCWD, old_base))
+                success = false;
+        } else {
+            remove_tree(AT_FDCWD, new_base);
+        }
+    }
+
+    free(retired_sample);
+    free(new_base);
+    free(old_base);
+    return success;
+}
+
+static bool remove_archive(struct monitor_history* history) {
+    if (history->series != 0)
+        return remove_tree(AT_FDCWD, history->directory);
+
+    /* The initial history shares its directory with the IPC and other series. */
+    char* base = base_path(history, history->base_number);
+    char* index = join_path(history->directory, "index");
+    bool success = base != NULL && index != NULL && remove_tree(AT_FDCWD, index) && remove_tree(AT_FDCWD, base);
+    if (!remove_tree(AT_FDCWD, history->workspace))
+        success = false;
+    free(index);
+    free(base);
+    return success;
+}
+
+static bool trim_archives(struct monitor_session* session) {
+    uintmax_t count = 0;
+    for (struct monitor_history* history = session->oldest; history != NULL; history = history->next)
+        count += history->latest_number - history->base_number + 1;
+
+    while (count > (uintmax_t)session->max_snapshots && session->oldest != session->active) {
+        struct monitor_history* oldest = session->oldest;
+        if (oldest->base_number < oldest->latest_number) {
+            if (!trim_archive_base(oldest))
+                return false;
+        } else {
+            if (!remove_archive(oldest))
+                return false;
+            session->oldest = oldest->next;
+            free_history(oldest);
+        }
+        --count;
+    }
+    return count <= (uintmax_t)session->max_snapshots;
+}
+
+static bool set_next_deadline(struct monitor_session* session,
+                              long period_ms) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
+        perror("Could not read the monitor clock");
+        return false;
+    }
+    session->period_ms = period_ms;
+    session->deadline = add_timer_period(now, period_ms);
+    return true;
+}
+
+static bool change_pid(struct monitor_session* session,
+                       long pid) {
+    if (pid == session->active->pid)
+        return true;
+    if (session->active->series == UINTMAX_MAX)
+        return false;
+
+    struct monitor_history* next = create_history(session->directory, session->active->series + 1, pid, session->max_snapshots);
+    if (next == NULL)
+        return false;
+    if (!publish_active_history(session->directory, next)) {
+        remove_tree(AT_FDCWD, next->directory);
+        free_history(next);
+        return false;
+    }
+
+    struct monitor_history* previous = session->active;
+    previous->next = next;
+    session->active = next;
+    if (previous->latest_snapshot != NULL) {
+        if (!remove_tree(AT_FDCWD, previous->latest_snapshot))
+            session->failed = true;
+        free(previous->latest_snapshot);
+        previous->latest_snapshot = NULL;
+    }
+    if (!trim_archives(session) || !set_next_deadline(session, session->period_ms))
+        session->failed = true;
+    return !session->failed;
+}
+
+static bool stream_history_file(FILE* reply,
+                                const char* path) {
+    FILE* file = fopen(path, "re");
+    if (file == NULL) {
+        perror(path);
+        return false;
+    }
+
+    bool success = true;
+    char buffer[4096];
+    size_t count;
+    while ((count = fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        if (fwrite(buffer, 1, count, reply) != count) {
+            success = false;
+            break;
+        }
+    }
+    if (ferror(file)) {
+        perror(path);
+        success = false;
+    }
+    if (fclose(file) == EOF) {
+        perror(path);
+        success = false;
+    }
+    return success;
+}
+
+static bool show_sample_operations(FILE* reply,
+                                   const char* sample) {
+    char* path = join_path(sample, "operations");
+    if (path == NULL)
+        return false;
+    FILE* operations = fopen(path, "re");
+    if (operations == NULL)
+        perror(path);
+    free(path);
+    if (operations == NULL)
+        return false;
+
+    char* operation = NULL;
+    char* name = NULL;
+    size_t operation_capacity = 0;
+    size_t name_capacity = 0;
+    bool success = true;
+
+    while (true) {
+        ssize_t operation_length = getdelim(&operation, &operation_capacity, '\0', operations);
+        if (operation_length == -1) {
+            success = feof(operations) && !ferror(operations);
+            break;
+        }
+        ssize_t name_length = getdelim(&name, &name_capacity, '\0', operations);
+        if (operation_length < 2 || operation[operation_length - 1] != '\0' || name_length < 2 || name[name_length - 1] != '\0' ||
+            strchr(name, '/') != NULL || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+            success = false;
+            break;
+        }
+
+        const char* subdirectory;
+        if (strcmp(operation, "CREATE") == 0)
+            subdirectory = "created";
+        else if (strcmp(operation, "MODIFY") == 0)
+            subdirectory = "patches";
+        else if (strcmp(operation, "DELETE") == 0)
+            subdirectory = NULL;
+        else {
+            success = false;
+            break;
+        }
+        if (fprintf(reply, "%s %s\n", operation, name) < 0) {
+            success = false;
+            break;
+        }
+
+        if (subdirectory != NULL) {
+            char* payload = NULL;
+            if (asprintf(&payload, "%s/%s/%s", sample, subdirectory, name) < 0) {
+                perror("Could not allocate the sample payload path");
+                success = false;
+                break;
+            }
+            success = stream_history_file(reply, payload) && fputc('\n', reply) != EOF;
+            free(payload);
+            if (!success)
+                break;
+        }
+    }
+
+    free(name);
+    free(operation);
+    if (fclose(operations) == EOF)
+        success = false;
+    return success;
+}
+
+static bool show_recent_samples(const struct monitor_history* history,
+                                uintmax_t count,
+                                FILE* reply) {
+    uintmax_t available = history->latest_number - history->base_number;
+    if (available == 0)
+        return fputs("No samples available\n", reply) >= 0;
+    if (count > available)
+        count = available;
+
+    uintmax_t number = history->latest_number - count + 1;
+    for (uintmax_t index = 0; index < count; ++index, ++number) {
+        char* sample = numbered_path(history->directory, "sample", number);
+        if (sample == NULL)
+            return false;
+        char* timestamp = join_path(sample, "timestamp");
+        bool success = timestamp != NULL && fprintf(reply, "sample-%ju ", number) >= 0 && stream_history_file(reply, timestamp) &&
+                       show_sample_operations(reply, sample);
+        free(timestamp);
+        free(sample);
+        if (!success)
+            return false;
+    }
+    return true;
+}
+
+static bool handle_monitor_command(const struct monitor_command* command,
+                                   FILE* reply,
+                                   void* context) {
+    struct monitor_session* session = context;
+    if (session->failed) {
+        fputs("The monitor is stopping after a history error\n", reply);
+        return false;
+    }
+    switch (command->kind) {
+    case MONITOR_COMMAND_PERIOD:
+        if (!set_next_deadline(session, command->value)) {
+            fputs("Could not update the sampling period\n", reply);
+            return false;
+        }
+        return fprintf(reply, "period %ld\n", session->period_ms) >= 0;
+    case MONITOR_COMMAND_PID:
+        if (!change_pid(session, command->value)) {
+            fprintf(reply, "Could not switch to PID %ld\n", command->value);
+            return false;
+        }
+        return fprintf(reply, "pid %ld\n", session->active->pid) >= 0;
+    case MONITOR_COMMAND_DIFF:
+        if (!show_recent_samples(session->active, (uintmax_t)command->value, reply)) {
+            fputs("Could not read the requested samples\n", reply);
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 static bool time_before(struct timespec left,
                         struct timespec right) {
     return left.tv_sec < right.tv_sec || (left.tv_sec == right.tv_sec && left.tv_nsec < right.tv_nsec);
 }
 
-static enum timer_event wait_for_tick(const sigset_t* signals,
-                                      struct timespec deadline) {
+static int poll_timeout(struct timespec now,
+                        struct timespec deadline) {
+    if (!time_before(now, deadline))
+        return 0;
+
+    time_t seconds = deadline.tv_sec - now.tv_sec;
+    long nanoseconds = deadline.tv_nsec - now.tv_nsec;
+    if (nanoseconds < 0) {
+        --seconds;
+        nanoseconds += 1000000000L;
+    }
+    return (int)(seconds * 1000 + (nanoseconds + 999999L) / 1000000L);
+}
+
+static enum timer_event wait_for_tick(struct monitor_session* session,
+                                      struct monitor_control* control,
+                                      int signal_fd) {
+    struct pollfd descriptors[] = {
+        {.fd = signal_fd, .events = POLLIN},
+        {.fd = control->fifo_fd, .events = POLLIN},
+    };
     while (true) {
         struct timespec now;
         if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
             perror("Could not read the monitor clock");
             return TIMER_ERROR;
         }
-
-        struct timespec timeout = {0};
-        if (time_before(now, deadline)) {
-            timeout.tv_sec = deadline.tv_sec - now.tv_sec;
-            timeout.tv_nsec = deadline.tv_nsec - now.tv_nsec;
-            if (timeout.tv_nsec < 0) {
-                --timeout.tv_sec;
-                timeout.tv_nsec += 1000000000L;
-            }
+        int timeout = poll_timeout(now, session->deadline);
+        int ready = poll(descriptors, sizeof(descriptors) / sizeof(descriptors[0]), timeout);
+        if (ready == -1) {
+            if (errno == EINTR)
+                continue;
+            perror("Could not wait for a monitor event");
+            return TIMER_ERROR;
         }
 
-        int signal_number = sigtimedwait(signals, NULL, &timeout);
-        if (signal_number >= 0)
-            return TIMER_STOP;
-        if (errno == EAGAIN)
-            return TIMER_TICK;
-        if (errno != EINTR) {
-            perror("Could not wait for the next monitor sample");
+        if (descriptors[0].revents & POLLIN) {
+            struct signalfd_siginfo signal_info;
+            if (read(signal_fd, &signal_info, sizeof(signal_info)) == (ssize_t)sizeof(signal_info))
+                return TIMER_STOP;
+            if (errno == EINTR || errno == EAGAIN)
+                continue;
+            perror("Could not read the monitor stop signal");
             return TIMER_ERROR;
+        }
+        if ((descriptors[0].revents | descriptors[1].revents) & (POLLERR | POLLHUP | POLLNVAL)) {
+            fprintf(stderr, "A monitor event descriptor failed\n");
+            return TIMER_ERROR;
+        }
+        if (ready == 0 || timeout == 0)
+            return TIMER_TICK;
+        if (descriptors[1].revents & POLLIN) {
+            if (!read_monitor_control(control, handle_monitor_command, session) || session->failed)
+                return TIMER_ERROR;
         }
     }
 }
 
-static bool monitor_loop(struct monitor_history* history,
-                         long pid,
-                         long period_ms,
-                         const sigset_t* signals) {
-    struct timespec deadline;
-    if (clock_gettime(CLOCK_MONOTONIC, &deadline) == -1) {
-        perror("Could not read the monitor clock");
+static bool monitor_loop(struct monitor_session* session,
+                         struct monitor_control* control,
+                         int signal_fd) {
+    if (!set_next_deadline(session, session->period_ms))
         return false;
-    }
-    deadline = add_timer_period(deadline, period_ms);
 
     while (true) {
-        enum timer_event event = wait_for_tick(signals, deadline);
+        enum timer_event event = wait_for_tick(session, control, signal_fd);
         if (event != TIMER_TICK)
             return event == TIMER_STOP;
-        if (record_sample(history, pid) == SAMPLE_STOP)
+        if (record_sample(session->active, session->active->pid) == SAMPLE_STOP || !trim_archives(session))
             return false;
 
         struct timespec now;
@@ -353,8 +732,8 @@ static bool monitor_loop(struct monitor_history* history,
             return false;
         }
         do {
-            deadline = add_timer_period(deadline, period_ms);
-        } while (time_before(deadline, now));
+            session->deadline = add_timer_period(session->deadline, session->period_ms);
+        } while (time_before(session->deadline, now));
     }
 }
 
@@ -363,38 +742,40 @@ static bool monitor_directory(long pid,
                               long period_ms,
                               long max_snapshots,
                               const sigset_t* signals) {
-    if (mkdir(directory, 0700) == -1) {
-        perror(directory);
+    struct monitor_history* initial = create_history(directory, 0, pid, max_snapshots);
+    if (initial == NULL)
         return false;
-    }
 
-    char* workspace = join_path(directory, ".work");
-    struct monitor_history history = {
+    struct monitor_session session = {
         .directory = directory,
-        .workspace = workspace,
-        .max_snapshots = (uintmax_t)max_snapshots,
+        .oldest = initial,
+        .active = initial,
+        .period_ms = period_ms,
+        .max_snapshots = max_snapshots,
     };
-    char* base = base_path(&history, 0);
-    bool initialized = false;
     bool success = false;
-
-    if (workspace != NULL && base != NULL) {
-        if (mkdir(workspace, 0700) == -1) {
-            perror(workspace);
+    if (publish_active_history(directory, initial)) {
+        int signal_fd = signalfd(-1, signals, SFD_NONBLOCK | SFD_CLOEXEC);
+        if (signal_fd == -1) {
+            perror("Could not create the monitor signal descriptor");
         } else {
-            initialized = take_snapshot(pid, base) && publish_index(&history, base, 0, 0);
-            if (initialized)
-                success = monitor_loop(&history, pid, period_ms, signals);
+            struct monitor_control control;
+            if (open_monitor_control(&control, directory)) {
+                success = monitor_loop(&session, &control, signal_fd);
+                if (!close_monitor_control(&control))
+                    success = false;
+            }
+            close(signal_fd);
         }
     }
 
-    if (!initialized)
-        remove_tree(AT_FDCWD, directory);
-    else if (!remove_tree(AT_FDCWD, workspace))
-        success = false;
-    free(history.latest_snapshot);
-    free(base);
-    free(workspace);
+    while (session.oldest != NULL) {
+        struct monitor_history* history = session.oldest;
+        session.oldest = history->next;
+        if (!remove_tree(AT_FDCWD, history->workspace))
+            success = false;
+        free_history(history);
+    }
     return success;
 }
 
