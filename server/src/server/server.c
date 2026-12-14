@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "server/server.h"
+#include "server/fifo.h"
+#include "server/transfer.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -16,43 +18,35 @@ enum {
     MAX_COMMAND_SIZE = 4096,
 };
 
+struct input {
+    int fd;
+    char line[MAX_COMMAND_SIZE + 1];
+    size_t line_size;
+    bool line_too_long;
+};
+
 struct client {
-    int tx_fd;
+    struct input tx;
     int rx_fd;
 };
 
-static int open_client_fifo(const char* path) {
-    const int fd = open(path, O_RDWR);
-    if (fd == -1) {
-        perror(path);
-        return -1;
-    }
+struct registrations {
+    struct client clients[MAX_CLIENTS];
+    size_t count;
+};
 
-    struct stat status;
-    if (fstat(fd, &status) == -1) {
-        perror(path);
-        close(fd);
-        return -1;
-    }
-    if (!S_ISFIFO(status.st_mode)) {
-        fprintf(stderr, "%s: expected a FIFO\n", path);
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
+static const char command_delimiters[] = " \t";
 
 static bool register_client(char* line,
                             struct client* client) {
-    const char* delimiters = " \t";
     char* next;
-    const char* command = strtok_r(line, delimiters, &next);
+    const char* command = strtok_r(line, command_delimiters, &next);
     if (command == NULL || strcmp(command, "REGISTER") != 0)
         return false;
 
-    const char* tx_path = strtok_r(NULL, delimiters, &next);
-    const char* rx_path = strtok_r(NULL, delimiters, &next);
-    if (tx_path == NULL || rx_path == NULL || strtok_r(NULL, delimiters, &next) != NULL) {
+    const char* tx_path = strtok_r(NULL, command_delimiters, &next);
+    const char* rx_path = strtok_r(NULL, command_delimiters, &next);
+    if (tx_path == NULL || rx_path == NULL || strtok_r(NULL, command_delimiters, &next) != NULL) {
         fputs("Usage: REGISTER <tx> <rx>\n", stderr);
         return false;
     }
@@ -72,80 +66,103 @@ static bool register_client(char* line,
         return false;
     }
 
-    const char ack[] = "ACK\n";
-    ssize_t written;
-    do {
-        written = write(rx_fd, ack, sizeof(ack) - 1);
-    } while (written == -1 && errno == EINTR);
-
-    if (written != (ssize_t)(sizeof(ack) - 1)) {
-        if (written == -1)
-            perror("write ACK");
-        else
-            fputs("Incomplete ACK\n", stderr);
+    if (!write_all(rx_fd, "ACK\n", sizeof("ACK\n") - 1)) {
+        perror("write ACK");
         close(rx_fd);
         close(tx_fd);
         return false;
     }
 
-    client->tx_fd = tx_fd;
-    client->rx_fd = rx_fd;
+    *client = (struct client){
+        .tx = {.fd = tx_fd},
+        .rx_fd = rx_fd,
+    };
     return true;
 }
 
+static bool read_input(struct input* input,
+                       int rx_fd,
+                       struct registrations* registrations) {
+    char buffer[4096];
+    const ssize_t bytes_read = read(input->fd, buffer, sizeof(buffer));
+    if (bytes_read == -1) {
+        if (errno == EINTR)
+            return true;
+        perror("read FIFO");
+        return false;
+    }
+    if (bytes_read == 0)
+        return false;
+
+    for (ssize_t i = 0; i < bytes_read; ++i) {
+        if (buffer[i] == '\n') {
+            if (!input->line_too_long && memchr(input->line, '\0', input->line_size) == NULL) {
+                input->line[input->line_size] = '\0';
+                if (rx_fd != -1)
+                    start_transfer(input->line, rx_fd);
+                else if (registrations->count == MAX_CLIENTS)
+                    fputs("Client limit reached\n", stderr);
+                else if (register_client(input->line, &registrations->clients[registrations->count]))
+                    ++registrations->count;
+            }
+            input->line_size = 0;
+            input->line_too_long = false;
+        } else if (input->line_size < MAX_COMMAND_SIZE) {
+            input->line[input->line_size++] = buffer[i];
+        } else {
+            input->line_too_long = true;
+        }
+    }
+
+    return true;
+}
+
+static void close_client(const struct client* client) {
+    close(client->rx_fd);
+    close(client->tx.fd);
+}
+
 static void read_commands(int command_fd) {
-    struct client clients[MAX_CLIENTS];
-    size_t client_count = 0;
-    char line[MAX_COMMAND_SIZE + 1];
-    size_t line_size = 0;
-    bool line_too_long = false;
+    struct registrations registrations = {0};
+    struct input commands = {.fd = command_fd};
 
     while (true) {
         // Rebuild the set because select leaves only ready descriptors in it.
         fd_set read_fds;
         FD_ZERO(&read_fds);
         FD_SET(command_fd, &read_fds);
+        int max_fd = command_fd;
+        for (size_t i = 0; i < registrations.count; ++i) {
+            const int tx_fd = registrations.clients[i].tx.fd;
+            FD_SET(tx_fd, &read_fds);
+            if (tx_fd > max_fd)
+                max_fd = tx_fd;
+        }
 
-        if (select(command_fd + 1, &read_fds, NULL, NULL, NULL) == -1) {
+        if (select(max_fd + 1, &read_fds, NULL, NULL, NULL) == -1) {
             if (errno == EINTR)
                 continue;
             perror("select");
             break;
         }
-        if (!FD_ISSET(command_fd, &read_fds))
-            continue;
 
-        char buffer[4096];
-        const ssize_t bytes_read = read(command_fd, buffer, sizeof(buffer));
-        if (bytes_read == -1) {
-            if (errno == EINTR)
-                continue;
-            perror("read");
-            break;
-        }
-        for (ssize_t i = 0; i < bytes_read; ++i) {
-            if (buffer[i] == '\n') {
-                if (!line_too_long && memchr(line, '\0', line_size) == NULL) {
-                    line[line_size] = '\0';
-                    if (client_count == MAX_CLIENTS)
-                        fputs("Client limit reached\n", stderr);
-                    else if (register_client(line, &clients[client_count]))
-                        ++client_count;
-                }
-                line_size = 0;
-                line_too_long = false;
-            } else if (line_size < MAX_COMMAND_SIZE) {
-                line[line_size++] = buffer[i];
+        size_t i = 0;
+        while (i < registrations.count) {
+            struct client* client = &registrations.clients[i];
+            if (FD_ISSET(client->tx.fd, &read_fds) && !read_input(&client->tx, client->rx_fd, &registrations)) {
+                close_client(client);
+                --registrations.count;
+                *client = registrations.clients[registrations.count];
             } else {
-                line_too_long = true;
+                ++i;
             }
         }
+        if (FD_ISSET(command_fd, &read_fds) && !read_input(&commands, -1, &registrations))
+            break;
     }
 
-    for (size_t i = 0; i < client_count; ++i) {
-        close(clients[i].rx_fd);
-        close(clients[i].tx_fd);
-    }
+    for (size_t i = 0; i < registrations.count; ++i)
+        close_client(&registrations.clients[i]);
 }
 
 void run_server(const char* fifo_path) {
