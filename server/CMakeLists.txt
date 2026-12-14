@@ -18,6 +18,13 @@ add_executable(server
 target_include_directories(server PRIVATE include)
 target_link_libraries(server PRIVATE Threads::Threads)
 
+add_executable(client
+    src/client/main.c
+    src/client/client.c
+)
+target_include_directories(client PRIVATE include)
+
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(server PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(client PRIVATE -Wall -Wextra -Wpedantic)
 endif()
