@@ -6,13 +6,13 @@
 #include <inttypes.h>
 #include <stdlib.h>
 
-bool parse_uint64(const char *text, uint64_t *value) {
+bool parse_uint64(const char* text,
+                  uint64_t* value) {
     if (text == NULL || *text == '\0')
         return false;
-    for (const char *digit = text; *digit != '\0'; ++digit) {
+    for (const char* digit = text; *digit != '\0'; ++digit)
         if (*digit < '0' || *digit > '9')
             return false;
-    }
 
     errno = 0;
     const uintmax_t parsed = strtoumax(text, NULL, 10);
@@ -22,7 +22,8 @@ bool parse_uint64(const char *text, uint64_t *value) {
     return true;
 }
 
-uint64_t count_hits(uint64_t points, uint32_t seed) {
+uint64_t count_hits(uint64_t points,
+                    uint32_t seed) {
     struct drand48_data random_state = {0};
     unsigned short seed_words[] = {
         0x330e,
